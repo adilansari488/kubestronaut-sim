@@ -9,6 +9,7 @@ import json
 import os
 import secrets
 import signal
+import socket
 import socketserver
 import stat
 import subprocess
@@ -90,6 +91,158 @@ def service_item(name):
         return None
     item = inventory().get(name)
     return item if item and owned_service(item) else None
+
+
+def address(item, network="default"):
+    for interface in item.get("status", {}).get("networks", []):
+        if interface["network"] == network:
+            return interface["ipv4Address"].split("/")[0]
+    return ""
+
+
+def update_shared_hosts():
+    items = inventory()
+    mapping = {}
+    ips = {}
+    for item in items.values():
+        if not owned_service(item):
+            continue
+        name = item["id"]
+        ip = address(item, CONTROL if name == "sim-conductor" else "default")
+        if ip:
+            mapping[name.removeprefix("sim-")] = ips[name] = ip
+        if name == "sim-facilitator" and address(item, CONTROL):
+            mapping["facilitator-control"] = address(item, CONTROL)
+    for nodes in owned_clusters(items).values():
+        for node in nodes:
+            ip = address(items[node])
+            if ip:
+                mapping[node] = ips[node] = ip
+
+    lines = ["127.0.0.1 localhost"] + [f"{ip} {name}" for name, ip in mapping.items()]
+    with tempfile.NamedTemporaryFile(mode="w", dir=SHARED_DIR, delete=False) as tmp:
+        tmp.write("\n".join(lines) + "\n")
+    os.replace(tmp.name, SHARED_DIR / "hosts")
+    with SERVICE_IPS_LOCK:
+        SERVICE_IPS.clear()
+        SERVICE_IPS.update(ips)
+    return mapping
+
+
+SERVICE_IPS: dict[str, str] = {}
+SERVICE_IPS_LOCK = threading.Lock()
+
+
+def current_target_ip(cname: str, refresh: bool = False) -> str:
+    if not refresh:
+        with SERVICE_IPS_LOCK:
+            ip = SERVICE_IPS.get(cname, "")
+            if ip:
+                return ip
+    items = inventory()
+    item = items.get(cname)
+    if item and (owned_service(item) or cname in owned_clusters(items).get("sim", [])):
+        return address(item)
+    return ""
+
+
+def start_tcp_proxy(bind_ip: str, listen_port: int, target_container: str, target_port: int):
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv.bind((bind_ip, listen_port))
+    srv.listen(64)
+
+    def pipe(src: socket.socket, dst: socket.socket):
+        try:
+            while True:
+                data = src.recv(65536)
+                if not data:
+                    break
+                dst.sendall(data)
+        except OSError:
+            pass
+        finally:
+            try:
+                dst.shutdown(socket.SHUT_WR)
+            except OSError:
+                pass
+
+    def handle(client: socket.socket):
+        ip = current_target_ip(target_container)
+        if not ip:
+            client.close()
+            return
+        upstream = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            upstream.settimeout(3.0)
+            upstream.connect((ip, target_port))
+            upstream.settimeout(None)
+        except OSError:
+            upstream.close()
+            ip = current_target_ip(target_container, refresh=True)
+            if not ip:
+                client.close()
+                return
+            upstream = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            try:
+                upstream.settimeout(3.0)
+                upstream.connect((ip, target_port))
+                upstream.settimeout(None)
+            except OSError:
+                upstream.close()
+                client.close()
+                return
+        t1 = threading.Thread(target=pipe, args=(client, upstream), daemon=True)
+        t2 = threading.Thread(target=pipe, args=(upstream, client), daemon=True)
+        t1.start()
+        t2.start()
+        t1.join()
+        t2.join()
+        client.close()
+        upstream.close()
+
+    def accept_loop():
+        while True:
+            try:
+                conn, _ = srv.accept()
+            except OSError:
+                break
+            threading.Thread(target=handle, args=(conn,), daemon=True).start()
+
+    threading.Thread(target=accept_loop, daemon=True).start()
+    return srv
+
+
+def update_ssh_forwards():
+    items = inventory()
+    clusters = owned_clusters(items)
+    lines = []
+    sim_nodes = clusters.get("sim", [])
+    for node in sim_nodes:
+        ip = address(items[node])
+        if not ip:
+            continue
+        if node.endswith("-control-plane"):
+            lines.append(f"2200 {ip} 22 {node} sim-control-plane")
+        elif "-worker-" in node:
+            idx_str = node.rsplit("-worker-", 1)[-1]
+            if idx_str.isdigit():
+                port = 2200 + int(idx_str)
+                alias = "sim-worker" if idx_str == "1" else f"sim-worker{idx_str}"
+                lines.append(f"{port} {ip} 22 {node} {alias}")
+
+    aux_ports = {"sched": 2211, "cni": 2212, "upgrade": 2213, "etcd": 2214}
+    for aux, port in aux_ports.items():
+        for node in clusters.get(f"aux-{aux}", []):
+            ip = address(items[node])
+            if ip and node.endswith("-control-plane"):
+                lines.append(f"{port} {ip} 22 {node} aux-{aux}-control-plane")
+                break
+
+    SHARED_DIR.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(mode="w", dir=SHARED_DIR, delete=False) as tmp:
+        tmp.write("\n".join(lines) + ("\n" if lines else ""))
+    os.replace(tmp.name, SHARED_DIR / "ssh-forwards")
 
 
 def stream_subprocess(cmd, handler, env=None, stdin_bytes=None):
@@ -227,7 +380,34 @@ class BridgeHandler(http.server.BaseHTTPRequestHandler):
             ):
                 self.send_json(400, {"error": "invalid exec target or command"})
                 return
+            if cid == "sim-k8s-env" and cmd == ["__kiac_bootstrap__"]:
+                stream_subprocess(
+                    ["bash", str(SCRIPTS_DIR / "kiac-bootstrap.sh"), "--recreate"],
+                    self,
+                    env={"SIM_KIAC_DIR": str(STATE_DIR)},
+                )
+                return
             stream_subprocess(["container", "exec", cid] + list(cmd), self)
+            return
+
+        if len(parts) == 4 and parts[0] == "v1" and parts[1] == "containers" and parts[3] == "restart":
+            svc = cid.removeprefix("sim-")
+            if svc not in ("instance-1", "instance-2", "docs-proxy", "facilitator"):
+                self.send_json(400, {"error": "invalid restart target"})
+                return
+            with HOST_EXEC_LOCK:
+                proc = subprocess.run(
+                    ["bash", str(SCRIPTS_DIR / "kiac-stack.sh"), "restart", svc],
+                    capture_output=True,
+                    text=True,
+                    env={**os.environ, "SIM_KIAC_DIR": str(STATE_DIR)},
+                    check=False,
+                )
+                update_shared_hosts()
+            if proc.returncode != 0:
+                self.send_json(500, {"error": proc.stderr.strip() or proc.stdout.strip() or "restart failed"})
+                return
+            self.send_json(200, {"ok": True})
             return
 
         if parsed.path == "/v1/kiac":
@@ -268,6 +448,36 @@ class BridgeHandler(http.server.BaseHTTPRequestHandler):
             self.send_json(200, {"exitCode": proc.returncode, "stdout": proc.stdout, "stderr": proc.stderr})
             return
 
+        if op == "cluster_create":
+            cluster = body.get("cluster", "")
+            k8s_version = body.get("k8s_version", "")
+            cni = body.get("cni", "")
+            workers = body.get("workers", 0)
+            if (cluster not in AUX or cluster in clusters or workers != 0
+                    or k8s_version not in ("", "1.36") or cni not in ("", "none")):
+                self.send_json(400, {"error": "invalid auxiliary cluster parameters"})
+                return
+            env = {
+                **os.environ,
+                "SIM_KIAC_DIR": str(STATE_DIR),
+                "AUX_CREATE_CLUSTER": cluster,
+                "AUX_CREATE_WORKERS": str(workers),
+                "AUX_CREATE_K8S_VERSION": k8s_version,
+                "AUX_CREATE_CNI": cni,
+            }
+            with HOST_EXEC_LOCK:
+                proc = subprocess.run(
+                    ["bash", str(SCRIPTS_DIR / "kiac-aux-create.sh")],
+                    capture_output=True,
+                    text=True,
+                    env=env,
+                    check=False,
+                )
+                update_ssh_forwards()
+                update_shared_hosts()
+            self.send_json(200, {"exitCode": proc.returncode, "stdout": proc.stdout, "stderr": proc.stderr})
+            return
+
         if op == "cluster_delete":
             if cluster not in AUX:
                 self.send_json(400, {"error": "invalid auxiliary cluster"})
@@ -277,6 +487,8 @@ class BridgeHandler(http.server.BaseHTTPRequestHandler):
                     [sys.executable, str(SCRIPTS_DIR / "kiac_resources.py"), "delete", cluster],
                     capture_output=True, text=True, check=False,
                 )
+                update_ssh_forwards()
+                update_shared_hosts()
             self.send_json(200, {"exitCode": proc.returncode, "stdout": proc.stdout, "stderr": proc.stderr})
             return
 
@@ -376,7 +588,15 @@ class BridgeHandler(http.server.BaseHTTPRequestHandler):
 
         if op == "node_start":
             proc = subprocess.run(["container", "start", node], capture_output=True, text=True, check=False)
+            update_ssh_forwards()
+            update_shared_hosts()
             self.send_json(200, {"exitCode": proc.returncode, "stdout": proc.stdout, "stderr": proc.stderr})
+            return
+
+        if op == "refresh_hosts":
+            update_ssh_forwards()
+            mapping = update_shared_hosts()
+            self.send_json(200, {"exitCode": 0, "hosts": mapping})
             return
 
         self.send_json(400, {"error": f"unknown op {op}"})
@@ -397,11 +617,29 @@ def main():
     gateway = ThreadingHTTPServer((gw, port), BridgeHandler)
     server.subnet = gateway.subnet = subnet
     BridgeHandler.token = rotate_token()
+    ui_bind = os.environ.get("SIM_BIND", "127.0.0.1")
+    ui_port = int(os.environ.get("SIM_UI_PORT", "8080"))
+    proxies = [
+        start_tcp_proxy(ui_bind, ui_port, "sim-facilitator", 8080),
+        start_tcp_proxy(ui_bind, 8081, "kiac-sim-control-plane", 80),
+        start_tcp_proxy(ui_bind, 8443, "kiac-sim-control-plane", 443),
+        start_tcp_proxy(ui_bind, 30080, "kiac-sim-control-plane", 30080),
+        start_tcp_proxy(ui_bind, 30081, "kiac-sim-control-plane", 30081),
+        start_tcp_proxy(ui_bind, 30082, "kiac-sim-control-plane", 30082),
+    ]
     threading.Thread(target=gateway.serve_forever, daemon=True).start()
     PORT_FILE.write_text(f"{port}\n", encoding="utf-8")
     PID_FILE.write_text(f"{os.getpid()}\n", encoding="utf-8")
 
+    def close_proxies():
+        for p in proxies:
+            try:
+                p.close()
+            except OSError:
+                pass
+
     def shutdown_handler(_signum, _frame):
+        close_proxies()
         threading.Thread(target=server.shutdown, daemon=True).start()
 
     signal.signal(signal.SIGTERM, shutdown_handler)
@@ -410,6 +648,7 @@ def main():
     try:
         server.serve_forever()
     finally:
+        close_proxies()
         gateway.shutdown()
         gateway.server_close()
         server.server_close()

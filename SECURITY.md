@@ -61,7 +61,8 @@ Neither control identifies anybody. Anyone who can genuinely reach
 
 **Defended:**
 
-- The Docker socket, from every container the candidate can reach.
+- The Docker socket and the [kiac bridge](#kiac-host-bridge), from
+  every container the candidate can reach.
 - The host from the exam instances, to the extent container isolation
   and a five-capability allowlist provide.
 
@@ -81,7 +82,7 @@ the cluster's ingress on `8081`/`8443`, and NodePorts `30080-30082`.
 | `127.0.0.1` (default) | Loopback only. Nothing off the machine can reach it. |
 | `0.0.0.0` | Reachable on your LAN. Lets you build on a desktop and sit the exam from a laptop, or a KCNA attempt from a phone. |
 
-The default lives in exactly one place — `${SIM_BIND:-127.0.0.1}` on
+The Docker default lives in exactly one place — `${SIM_BIND:-127.0.0.1}` on
 every published port in [docker-compose.yaml](docker-compose.yaml).
 Neither launcher sets it, so a direct `docker compose up` gets the same
 default as `./sim up`.
@@ -94,6 +95,9 @@ reaches the `INPUT` chain that `ufw` and `firewalld` manage. `ufw deny
 `DOCKER-USER`, or binding to loopback, does.
 
 ## Container privileges
+
+The following table describes Docker Compose. For Apple containers see
+[kiac host bridge](#kiac-host-bridge).
 
 | Container | Privilege | Reason |
 |---|---|---|
@@ -180,7 +184,7 @@ Three things have to hold:
 The pinned version does not move until then. Bumping it is not an option
 — there is nothing to bump to.
 
-## The conductor is the one real boundary
+## The Docker conductor
 
 Resetting the environment needs the Docker socket. That power lives in
 exactly one container:
@@ -197,27 +201,43 @@ boundary is **privilege, not candidate access**.
 
 ## kiac host bridge
 
-The [host bridge](scripts/kiac-bridge.py) is a separate, opt-in component.
-The simulator launcher does not start it yet. It can find services,
-execute commands inside the setup helper, instances and registry,
-query simulator clusters and their kubeconfigs, delete managed auxiliary
-clusters, start and run commands on exam nodes and load images.
+On Apple Silicon, [the bridge](scripts/kiac-bridge.py) runs as the Mac
+user. Like the Docker socket, it grants control of the exam environment.
+The conductor can run commands in the instances, registry and setup
+helper, restart instances, the facilitator and docs proxy, and invoke
+the fixed cluster bootstrap script. The helper uses the same API for
+bank setup. It can create and delete auxiliary clusters, retrieve exam
+kubeconfigs, start and run commands on exam nodes, load images and
+refresh DNS and SSH mappings.
 
-The bridge requires a host-only `sim-control` network. It listens on
-`127.0.0.1` and the network's IPv4 gateway, on port `19000` by default.
-Every route checks the peer address and a fresh 32-byte bearer secret
-stored in `.sim-kiac/bridge/bridge-token` (mode `0600`). Keep both the
-control network and this directory away from exam containers. Only the
-trusted conductor and setup helper should receive the credential.
+The bridge listens on `127.0.0.1` and the IPv4 gateway of the internal
+`sim-control` network, on port `19000` by default. It refuses startup
+without that gateway. `SIM_BIND` only changes the separate UI and cluster
+port forwards. Only the conductor, setup helper and facilitator join
+`sim-control`. The conductor has no exam network interface. Requests
+from outside the control subnet and loopback are rejected.
+
+Every bridge route requires a fresh 32-byte bearer secret generated at
+startup. The host stores it in `.sim-kiac/bridge/bridge-token` (mode
+`0600`). Only the conductor and setup helper mount the directory, read-only
+at `/run/sim-bridge`. Treat both as trusted. The facilitator can reach
+the bridge but has no token. The desktop, instances and cluster nodes
+receive neither the directory nor the control network.
 
 - Service names must match the simulator's fixed list and the service
   must carry this checkout's ownership label. Cluster operations are
   limited to `sim`, `aux-sched`, `aux-cni`, `aux-upgrade` and `aux-etcd`.
   The host records exact node names and creation dates after creation.
-  The resource manager checks these records before deletion, so a name
-  alone grants no authority over another cluster.
+  Reset and purge also check those records, so a name alone grants no
+  authority over another cluster.
 - Archive imports open regular files beneath `/shared/` without following
   symlinks. Every host kiac command uses `.sim-kiac/kiac-kubeconfig`.
+  The exam gets a separate exported kubeconfig in the shared directory.
+- Both instances add the five capabilities listed above for Podman.
+  They mount `banks/`, `tests/` and `/shared` read-only. The desktop
+  mounts `/shared` read-only and adds `NET_ADMIN` to remove default routes
+  and install IPv4 and IPv6 output rules. If any step fails, the
+  desktop exits before starting the graphical session.
 
 ## The session gates are not security
 

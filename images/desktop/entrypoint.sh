@@ -1,5 +1,22 @@
 #!/usr/bin/env bash
 set -euo pipefail
+if [ "${SIM_BLOCK_DIRECT_EGRESS:-0}" = "1" ]; then
+  # An absent default route is fine. Any failure to inspect or remove
+  # a route, or install either firewall, must stop before starting X.
+  for family in -4 -6; do
+    routes=$(ip "$family" route show default)
+    if [ -n "$routes" ]; then
+      ip "$family" route del default
+    fi
+  done
+  ip6tables -P OUTPUT DROP
+  ip6tables -A OUTPUT -o lo -j ACCEPT
+  iptables -P OUTPUT DROP
+  iptables -A OUTPUT -o lo -j ACCEPT
+  iptables -A OUTPUT -d 192.168.0.0/16 -j ACCEPT
+  iptables -A OUTPUT -d 10.0.0.0/8 -j ACCEPT
+  iptables -A OUTPUT -d 172.16.0.0/12 -j ACCEPT
+fi
 echo "waiting for shared ssh key..."
 until [ -s /shared/ssh/id_ed25519 ]; do sleep 2; done
 install -d -m 700 -o candidate -g candidate /home/candidate/.ssh
