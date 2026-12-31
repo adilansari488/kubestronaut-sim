@@ -9,7 +9,7 @@ model — see [Hosted deployments](#hosted-deployments).
 
 ## The one thing to know
 
-**There is no authentication anywhere in this stack.**
+**The simulator UI and its API have no login.**
 
 Anyone who can reach port `8080` can:
 
@@ -194,6 +194,55 @@ exactly one container:
 
 The candidate's browser can reach that proxy. That is intentional: the
 boundary is **privilege, not candidate access**.
+
+## kiac host bridge
+
+The [host bridge](scripts/kiac-bridge.py) is a separate, opt-in component.
+The simulator launcher does not start it yet. It can find services,
+execute commands inside the setup helper, instances and registry,
+query simulator clusters and their kubeconfigs, delete managed auxiliary
+clusters, start and run commands on exam nodes and load images.
+
+The bridge requires a host-only `sim-control` network. It listens on
+`127.0.0.1` and the network's IPv4 gateway, on port `19000` by default.
+Every route checks the peer address and a fresh 32-byte bearer secret
+stored in `.sim-kiac/bridge/bridge-token` (mode `0600`). Both the state
+directory and its `bridge/` subdirectory have mode `0700`. The token
+stays outside `shared/` and is removed on normal shutdown, including
+`SIGHUP`. Keep the desktop, instances and exam nodes off `sim-control`.
+
+**Who needs the token?** This standalone bridge mounts nothing. In the
+planned runtime, the conductor uses the bridge to run commands. Bank
+setup scripts also invoke `kind` and `docker` inside the setup helper
+(`sim-k8s-env`). Its CLI shims call the Mac directly to get kubeconfigs,
+load images and run node commands. These calls do not pass through the
+conductor, so giving only the conductor a token would break setup.
+Auxiliary cluster creation is part of that follow-up. This standalone
+HTTP API has no create route.
+
+The helper joins the exam network too. A compromised helper could use
+the full bridge API, even with a read-only token mount. Treat the helper
+and the bank code it runs as trusted. Keep the credential out of exam
+mounts and logs. To keep the token exclusively in the conductor, the
+runtime would need to mediate the helper's operations there.
+
+Both listeners share 16 request slots. Each connection serves one request
+with a five-second socket inactivity timeout and a 1 MiB body limit.
+Use the listener's numeric address and port as `Host`. Requests with an
+`Origin` are rejected. Host commands have a 512 KiB combined output cap
+and a 120-second deadline (10 seconds for inventory and network inspection,
+600 seconds for local cluster creation). A disconnect stops the host CLI
+process group. Code already running inside a VM can outlive that CLI.
+
+- Service names must match the simulator's fixed list and the service
+  must carry this checkout's ownership label. Cluster operations are
+  limited to `sim`, `aux-sched`, `aux-cni`, `aux-upgrade`, `aux-etcd` and
+  `aux-join`. Only `aux-join` has a worker among the auxiliary clusters.
+  The host records exact node names and creation dates after creation.
+  The resource manager checks these records before deletion, so a name
+  alone grants no authority over another cluster.
+- Archive imports open regular files beneath `/shared/` without following
+  symlinks. Every host kiac command uses `.sim-kiac/kiac-kubeconfig`.
 
 ## The session gates are not security
 
