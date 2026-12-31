@@ -17,12 +17,15 @@ import tempfile
 import threading
 import urllib.parse
 
+from kiac_forward import start_proxies, update_shared_hosts, update_ssh_forwards
 from kiac_command import CommandLimit, run
 from kiac_resources import (
-    AUX, CONTROL, SERVICES, STATE_DIR, delete, inventory, owned_clusters,
+    AUX, CONTROL, ROOT, SERVICES, STATE_DIR, delete, inventory, owned_clusters,
     owned_service, prepare_state,
 )
 
+SCRIPTS_DIR = ROOT / "scripts"
+HELPER_DIR = STATE_DIR / "helper-bridge"
 SHARED_DIR = STATE_DIR / "shared"
 BRIDGE_DIR = STATE_DIR / "bridge"
 TOKEN_FILE = BRIDGE_DIR / "bridge-token"
@@ -36,13 +39,13 @@ MAX_CLIENTS = 16
 SOCKET_TIMEOUT = 5
 
 
-def rotate_token():
-    BRIDGE_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
-    BRIDGE_DIR.chmod(0o700)
+def rotate_token(directory=BRIDGE_DIR):
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    directory.chmod(0o700)
     token = secrets.token_hex(32)
-    with tempfile.NamedTemporaryFile(mode="w", dir=BRIDGE_DIR, delete=False) as tmp:
+    with tempfile.NamedTemporaryFile(mode="w", dir=directory, delete=False) as tmp:
         tmp.write(token + "\n")
-    os.replace(tmp.name, TOKEN_FILE)
+    os.replace(tmp.name, directory / "bridge-token")
     return token
 
 
@@ -101,6 +104,7 @@ class BridgeHandler(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     timeout = SOCKET_TIMEOUT
     token = ""
+    helper_token = ""
 
     def log_message(self, format, *args):
         sys.stderr.write("[kiac-bridge] " + (format % args) + "\n")
@@ -117,13 +121,19 @@ class BridgeHandler(http.server.BaseHTTPRequestHandler):
             return
 
     def run_command(self, cmd, **kwargs):
-        return run(cmd, client=self.connection, stopping=self.server.stopping, **kwargs)
+        env = dict(kwargs.pop("env", os.environ), SIM_KIAC_MANAGED="1")
+        return run(cmd, client=self.connection, stopping=self.server.stopping, env=env, **kwargs)
 
     def send_result(self, proc):
         self.send_json(200, {"exitCode": proc.returncode, "stdout": proc.stdout,
                              "stderr": proc.stderr})
 
-    def stream_command(self, cmd):
+    def refresh_maps(self):
+        items = inventory(self.run_command)
+        update_ssh_forwards(items)
+        return update_shared_hosts(items)
+
+    def stream_command(self, cmd, timeout=None):
         self.send_response(200)
         self.send_header("Content-Type", "application/x-ndjson")
         self.send_header("Connection", "close")
@@ -133,7 +143,7 @@ class BridgeHandler(http.server.BaseHTTPRequestHandler):
             self.wfile.write((json.dumps(event) + "\n").encode())
 
         try:
-            proc = self.run_command(cmd, on_line=lambda line: emit({"line": line}))
+            proc = self.run_command(cmd, timeout=timeout, on_line=lambda line: emit({"line": line}))
         except CommandLimit as exc:
             emit({"error": str(exc)})
             return
@@ -154,7 +164,13 @@ class BridgeHandler(http.server.BaseHTTPRequestHandler):
             self.send_json(403, {"error": "forbidden host or origin"})
             return False
         auth = self.headers.get("Authorization", "")
-        expected = f"Bearer {self.token}"
+        # The dual-homed helper never gets the conductor credential.
+        self.from_helper = bool(self.helper_token and auth.isascii() and
+                                hmac.compare_digest(auth, f"Bearer {self.helper_token}"))
+        if self.from_helper and (self.command != "POST" or self.path != "/v1/kiac"):
+            self.send_json(403, {"error": "helper route denied"})
+            return False
+        expected = f"Bearer {self.helper_token if self.from_helper else self.token}"
         if (not self.token or len(self.headers.get_all("Authorization", [])) != 1
                 or not auth.isascii() or not hmac.compare_digest(auth, expected)):
             self.close_connection = True
@@ -224,12 +240,42 @@ class BridgeHandler(http.server.BaseHTTPRequestHandler):
 
         if len(parts) == 4 and parts[:2] == ["v1", "containers"] and parts[3] == "exec":
             cmd = body.get("cmd")
+            if cid == "sim-k8s-env" and cmd == ["__kiac_bootstrap__"]:
+                self.stream_command(["bash", str(SCRIPTS_DIR / "kiac-bootstrap.sh"), "--recreate"],
+                                    timeout=3600)
+                return
+            if cid == "sim-k8s-env" and cmd == ["__kiac_remove__"]:
+                self.stream_command([sys.executable, str(SCRIPTS_DIR / "kiac_resources.py"), "purge"])
+                return
+            if cid == "sim-desktop" and cmd == ["sh", "-c", "mkdir -p /etc/sim && touch /etc/sim/new-attempt"]:
+                self.stream_command(["container", "exec", cid] + cmd)
+                return
             if not valid_command(cmd) or cid not in (
                 "sim-instance-1", "sim-instance-2", "sim-k8s-env", "sim-registry"
             ):
                 self.send_json(400, {"error": "invalid exec target or command"})
                 return
-            self.stream_command(["container", "exec", cid] + cmd)
+            self.stream_command(["container", "exec", cid] + cmd,
+                                timeout=1800 if cid == "sim-k8s-env" else None)
+            return
+
+        if len(parts) == 4 and parts[:2] == ["v1", "containers"] and parts[3] == "restart":
+            svc = cid.removeprefix("sim-")
+            if svc not in ("instance-1", "instance-2", "desktop", "docs-proxy", "facilitator"):
+                self.send_json(400, {"error": "invalid restart target"})
+                return
+            if not HOST_EXEC_LOCK.acquire(blocking=False):
+                self.send_json(409, {"error": "host operation in progress"})
+                return
+            try:
+                proc = self.run_command(["bash", str(SCRIPTS_DIR / "kiac-stack.sh"), "restart", svc])
+                self.refresh_maps()
+            finally:
+                HOST_EXEC_LOCK.release()
+            if proc.returncode:
+                self.send_json(502, {"error": proc.stderr.strip() or "restart failed"})
+            else:
+                self.send_json(200, {"ok": True})
             return
 
         if parsed.path == "/v1/kiac":
@@ -241,12 +287,27 @@ class BridgeHandler(http.server.BaseHTTPRequestHandler):
 
     def handle_kiac_op(self, body: dict):
         op = body.get("op", "")
+        if self.from_helper and op not in (
+                "cluster_list", "cluster_nodes", "cluster_kubeconfig", "cluster_create",
+                "cluster_delete", "load_image", "node_exec", "node_inspect_running", "node_start"):
+            self.send_json(403, {"error": "helper operation denied"})
+            return
+        if op == "refresh_hosts":
+            self.send_json(200, {"exitCode": 0, "hosts": self.refresh_maps()})
+            return
         items = inventory(self.run_command)
         clusters = owned_clusters(items)
         cluster = body.get("cluster", "sim")
         if op == "cluster_list":
             names = "".join(name + "\n" for name in clusters)
             self.send_json(200, {"exitCode": 0, "stdout": names, "stderr": ""})
+            return
+
+        # kind delete succeeds for an absent cluster. Never invoke kiac
+        # for an unowned node or a stale ownership record.
+        if (op == "cluster_delete" and cluster in AUX and cluster not in clusters
+                and not any(name.startswith(f"kiac-{cluster}-") for name in items)):
+            self.send_json(200, {"exitCode": 0, "stdout": "", "stderr": ""})
             return
 
         if op in ("cluster_nodes", "cluster_kubeconfig", "cluster_delete", "load_image"):
@@ -269,6 +330,29 @@ class BridgeHandler(http.server.BaseHTTPRequestHandler):
             self.send_result(self.run_command(["kiac", "get", "kubeconfig", "--name", cluster]))
             return
 
+        if op == "cluster_create":
+            workers = body.get("workers", 0)
+            version = body.get("k8s_version", "")
+            cni = body.get("cni", "")
+            if (cluster not in AUX or cluster in clusters or type(workers) is not int
+                    or workers != (1 if cluster == "aux-join" else 0)
+                    or version not in ("", "1.36") or cni not in ("", "none")):
+                self.send_json(400, {"error": "invalid auxiliary cluster parameters"})
+                return
+            if not HOST_EXEC_LOCK.acquire(blocking=False):
+                self.send_json(409, {"error": "host operation in progress"})
+                return
+            try:
+                env = dict(os.environ, AUX_CREATE_CLUSTER=cluster, AUX_CREATE_WORKERS=str(workers),
+                           AUX_CREATE_K8S_VERSION=version, AUX_CREATE_CNI=cni)
+                proc = self.run_command(["bash", str(SCRIPTS_DIR / "kiac-aux-create.sh")],
+                                        env=env, timeout=600)
+                self.refresh_maps()
+            finally:
+                HOST_EXEC_LOCK.release()
+            self.send_result(proc)
+            return
+
         if op == "cluster_delete":
             if cluster not in AUX:
                 self.send_json(400, {"error": "invalid auxiliary cluster"})
@@ -278,6 +362,7 @@ class BridgeHandler(http.server.BaseHTTPRequestHandler):
                 return
             try:
                 proc = delete(cluster, self.run_command)
+                self.refresh_maps()
             finally:
                 HOST_EXEC_LOCK.release()
             self.send_result(proc)
@@ -357,7 +442,9 @@ class BridgeHandler(http.server.BaseHTTPRequestHandler):
             return
 
         if op == "node_start":
-            self.send_result(self.run_command(["container", "start", node]))
+            proc = self.run_command(["container", "start", node])
+            self.refresh_maps()
+            self.send_result(proc)
             return
 
         self.send_json(400, {"error": f"unknown op {op}"})
@@ -412,7 +499,11 @@ def main():
     gw, subnet = control_gateway()
     server, gateway = listeners(gw, subnet, int(os.environ.get("SIM_BRIDGE_PORT", "19000")))
     port = server.server_port
+    runtime = os.environ.get("SIM_KIAC_RUNTIME") == "1"
+    proxies = start_proxies() if runtime else []
     BridgeHandler.token = rotate_token()
+    if runtime:
+        BridgeHandler.helper_token = rotate_token(HELPER_DIR)
     threading.Thread(target=gateway.serve_forever, daemon=True).start()
     PORT_FILE.write_text(f"{port}\n", encoding="utf-8")
     PID_FILE.write_text(f"{os.getpid()}\n", encoding="utf-8")
@@ -425,14 +516,21 @@ def main():
     signal.signal(signal.SIGTERM, shutdown_handler)
     signal.signal(signal.SIGINT, shutdown_handler)
     signal.signal(signal.SIGHUP, shutdown_handler)
+    if runtime:
+        (HELPER_DIR / "bridge-url").write_text(f"http://{gw}:{port}\n", encoding="utf-8")
     URL_FILE.write_text(f"http://{gw}:{port}\n", encoding="utf-8")
     try:
         server.serve_forever()
     finally:
         server.stopping.set()
+        for proxy in proxies:
+            proxy.close()
         gateway.shutdown()
         gateway.server_close()
         server.server_close()
+        if runtime:
+            (HELPER_DIR / "bridge-token").unlink(missing_ok=True)
+            (HELPER_DIR / "bridge-url").unlink(missing_ok=True)
         TOKEN_FILE.unlink(missing_ok=True)
         URL_FILE.unlink(missing_ok=True)
         PID_FILE.unlink(missing_ok=True)

@@ -6,7 +6,9 @@ set -uo pipefail
 . /banks/_lib/checks.sh
 
 AUX=/home/candidate/.kube/aux-join
-NODE=aux-join-worker
+# shellcheck source=../../../_lib/node-names.sh
+. /banks/_lib/node-names.sh
+NODE=$(resolve_sim_node aux-join-worker)
 
 # Whether a service starts at boot is written on the machine and nowhere in the
 # API. The login is by key, port and hostname, not by the alias in the

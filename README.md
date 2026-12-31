@@ -33,6 +33,8 @@ cd kubestronaut-sim
 ./sim up        # downloads the images the first time
 ```
 
+On Apple Silicon, you can also test the [kiac runtime](docs/kiac.md).
+
 On Windows the launcher is PowerShell, and needs no `python3`:
 
 ```powershell

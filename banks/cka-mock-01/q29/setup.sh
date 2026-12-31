@@ -10,8 +10,10 @@ set -euo pipefail
 . /banks/_lib/aux-cluster.sh
 
 CLUSTER=aux-join
-CP=aux-join-control-plane
-WORKER=aux-join-worker
+# shellcheck source=../../_lib/node-names.sh
+. /banks/_lib/node-names.sh
+CP=$(resolve_sim_node aux-join-control-plane)
+WORKER=$(resolve_sim_node aux-join-worker)
 WORKER_SSH=2216
 NS=vulpecula
 IMAGE=busybox:1.37

@@ -5,7 +5,9 @@ set -euo pipefail
 # machine, the kubelet enabled there, and the label through the API.
 
 KC=/home/candidate/.kube/aux-join
-NODE=aux-join-worker
+# shellcheck source=../../../banks/_lib/node-names.sh
+. /banks/_lib/node-names.sh
+NODE=$(resolve_sim_node aux-join-worker)
 
 SSH_OPTS=(-n -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null
           -o LogLevel=ERROR -o ConnectTimeout=10)

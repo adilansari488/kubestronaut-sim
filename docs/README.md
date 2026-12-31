@@ -14,6 +14,7 @@ cd kubestronaut-sim
 ## Get started
 
 - [Install](install.md): per-OS setup, including the clone.
+- [Run with kiac on Apple Silicon](kiac.md)
 - [Taking an exam](taking-an-exam.md): sit one, then read the verdicts.
 - [Updating](install.md#updating): pull a release and restart without losing an attempt.
 

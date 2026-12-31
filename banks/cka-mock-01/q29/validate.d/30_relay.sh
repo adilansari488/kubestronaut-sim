@@ -8,7 +8,9 @@ set -uo pipefail
 
 AUX=/home/candidate/.kube/aux-join
 NS=vulpecula
-NODE=aux-join-worker
+# shellcheck source=../../../_lib/node-names.sh
+. /banks/_lib/node-names.sh
+NODE=$(resolve_sim_node aux-join-worker)
 
 kaux() { kubectl --kubeconfig "$AUX" --request-timeout=5s "$@" 2>/dev/null; }
 

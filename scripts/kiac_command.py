@@ -19,9 +19,12 @@ def run(cmd, *, client=None, stdin=subprocess.DEVNULL, on_line=None,
     """Capture both pipes under one budget. Stream merged lines for exec."""
     deadline = time.monotonic() + (COMMAND_TIMEOUT if timeout is None else timeout)
     stderr = subprocess.STDOUT if on_line else subprocess.PIPE
+    # A resource script launched inside a managed shell must stay in
+    # that shell's process group so a disconnect also stops its CLI.
+    nested = os.environ.get("SIM_KIAC_MANAGED") == "1" and client is None
     with selectors.DefaultSelector() as events, subprocess.Popen(
         cmd, stdin=stdin, stdout=subprocess.PIPE, stderr=stderr, env=env,
-        start_new_session=True,
+        start_new_session=not nested,
     ) as proc:
         try:
             if client is not None:
@@ -70,7 +73,9 @@ def run(cmd, *, client=None, stdin=subprocess.DEVNULL, on_line=None,
             # A CLI can leave helpers holding its pipes. Reap the leader
             # via Popen's context manager even on a failed socket write.
             try:
-                if proc.returncode is None:
+                if nested:
+                    proc.kill()
+                elif proc.returncode is None:
                     os.killpg(proc.pid, signal.SIGKILL)
             except ProcessLookupError:
                 pass

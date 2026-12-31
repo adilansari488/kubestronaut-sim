@@ -13,7 +13,7 @@ ssh cka-aux-join-worker    # aux-join-worker, the new machine
 version the cluster runs. The images it needs are already there.
 
 1. Use `kubeadm` to add the new machine to `aux-join` as a **worker** node. Keep
-   its own name, `aux-join-worker`. It has to reach `Ready`.
+   its own hostname (`aux-join-worker` on kind or `kiac-aux-join-worker-1` on kiac). It has to reach `Ready`.
 2. After a reboot, the machine has to come back as a node by itself, with nobody
    logging in to start anything.
 3. Deployment `relay` in Namespace `vulpecula` waits for a node with the label

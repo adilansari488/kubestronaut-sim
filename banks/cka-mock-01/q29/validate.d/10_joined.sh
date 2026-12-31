@@ -8,7 +8,9 @@ set -uo pipefail
 . /banks/_lib/checks.sh
 
 AUX=/home/candidate/.kube/aux-join
-NODE=aux-join-worker
+# shellcheck source=../../../_lib/node-names.sh
+. /banks/_lib/node-names.sh
+NODE=$(resolve_sim_node aux-join-worker)
 
 nodes=$(kubectl --kubeconfig "$AUX" --request-timeout=5s get nodes -o json 2>/dev/null \
   | jq '[ .items[]?

@@ -41,6 +41,9 @@ only the one it created. It runs `curlimages/curl` on the default network
 without credentials to verify isolation. The offline check below uses
 stub CLIs and does not require a Mac.
 
+For a running exam, use the [runtime verification guide](docs/kiac.md).
+The Apple checks are separate from Docker Compose smoke tests.
+
 ## Before you push
 
 Run these. They need no Docker and take seconds:

@@ -49,6 +49,8 @@ type Controller struct {
 	Catalog      *catalog.Catalog
 	BankFile     string
 	RestartExtra []string
+	BootstrapCmd []string
+	RemoveCmd    []string
 
 	Registry string
 	Desktop  string
@@ -72,6 +74,20 @@ var (
 	removeCmd      = []string{"bash", "-c", removeClusters}
 	bootstrapCmd   = []string{"bash", "-c", removeClusters + " || true; /opt/sim/bootstrap.sh"}
 )
+
+func (c *Controller) bootstrapCommand() []string {
+	if len(c.BootstrapCmd) > 0 {
+		return c.BootstrapCmd
+	}
+	return bootstrapCmd
+}
+
+func (c *Controller) removeCommand() []string {
+	if len(c.RemoveCmd) > 0 {
+		return c.RemoveCmd
+	}
+	return removeCmd
+}
 
 func (c *Controller) wipeCandidateState(ctx context.Context, jobID string) error {
 	for _, inst := range c.Instances {
@@ -172,7 +188,7 @@ func (c *Controller) runReset(jobID string, mcq bool) {
 		}
 
 		c.Store.StartPhase(jobID, "recreate-cluster")
-		if err := c.execChecked(ctx, jobID, "recreate-cluster", "k8s-env", bootstrapCmd); err != nil {
+		if err := c.execChecked(ctx, jobID, "recreate-cluster", "k8s-env", c.bootstrapCommand()); err != nil {
 			c.Store.Fail(jobID, err.Error())
 			return
 		}
@@ -294,7 +310,7 @@ func (c *Controller) runSwitch(jobID, bank string, mcq, provision, oldCluster bo
 
 	if !mcq {
 		c.Store.StartPhase(jobID, "recreate-cluster")
-		if err := c.execChecked(ctx, jobID, "recreate-cluster", "k8s-env", bootstrapCmd); err != nil {
+		if err := c.execChecked(ctx, jobID, "recreate-cluster", "k8s-env", c.bootstrapCommand()); err != nil {
 			c.Store.Fail(jobID, err.Error())
 			return
 		}
@@ -331,7 +347,7 @@ func (c *Controller) runSwitch(jobID, bank string, mcq, provision, oldCluster bo
 		c.Store.StartPhase(jobID, "remove-cluster")
 		removing, cancel := context.WithTimeout(ctx, c.RemoveBudget)
 		defer cancel()
-		if err := c.execChecked(removing, jobID, "remove-cluster", "k8s-env", removeCmd); err != nil {
+		if err := c.execChecked(removing, jobID, "remove-cluster", "k8s-env", c.removeCommand()); err != nil {
 			c.Store.AppendLog(jobID, "the previous exam's cluster was not removed: "+err.Error())
 		}
 	}

@@ -124,7 +124,10 @@ copy of the images it runs.
 
 ## macOS
 
-Docker Desktop, and `python3` for the launcher.
+Docker Desktop and Python 3 work on Intel and Apple Silicon Macs.
+On Apple Silicon, the [experimental kiac runtime](kiac.md) can run the
+simulator using Apple container. Follow that guide to select kiac.
+The steps below cover Docker Desktop.
 
 ### 1. Docker Desktop
 

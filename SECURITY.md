@@ -119,7 +119,7 @@ the cluster's ingress on `8081`/`8443`, and NodePorts `30080-30082`.
 | `127.0.0.1` (default) | Loopback only. Nothing off the machine can reach it. |
 | `0.0.0.0` | Reachable on your LAN. Lets you build on a desktop and sit the exam from a laptop, or a KCNA attempt from a phone. |
 
-The default lives in exactly one place — `${SIM_BIND:-127.0.0.1}` on
+The Docker default lives in exactly one place — `${SIM_BIND:-127.0.0.1}` on
 every published port in [docker-compose.yaml](docker-compose.yaml).
 Neither launcher sets it, so a direct `docker compose up` gets the same
 default as `./sim up`.
@@ -137,6 +137,9 @@ reaches the `INPUT` chain that `ufw` and `firewalld` manage. `ufw deny
 `DOCKER-USER`, or binding to loopback, does.
 
 ## Container privileges
+
+The following table describes Docker Compose. For Apple containers see
+[kiac host bridge](#kiac-host-bridge).
 
 | Container | Privilege | Reason |
 |---|---|---|
@@ -240,41 +243,41 @@ boundary is **privilege, not candidate access**.
 
 ## kiac host bridge
 
-The [host bridge](scripts/kiac-bridge.py) is a separate, opt-in component.
-The simulator launcher does not start it yet. It can find services,
-execute commands inside the setup helper, instances and registry,
-query simulator clusters and their kubeconfigs, delete managed auxiliary
-clusters, start and run commands on exam nodes and load images.
+On Apple Silicon the [bridge](scripts/kiac-bridge.py) runs as the Mac
+user when you select the [kiac runtime](docs/kiac.md). It binds to
+127.0.0.1 and the IPv4 gateway of the host-only sim-control network.
+Only the UI and the forwarded exam ports follow SIM_BIND. The conductor,
+facilitator and setup helper join sim-control. Only the conductor has
+no interface on the exam network.
 
-The bridge requires a host-only `sim-control` network. It listens on
-`127.0.0.1` and the network's IPv4 gateway, on port `19000` by default.
-Every route checks the peer address and a fresh 32-byte bearer secret
-stored in `.sim-kiac/bridge/bridge-token` (mode `0600`). Both the state
-directory and its `bridge/` subdirectory have mode `0700`. The token
-stays outside `shared/` and is removed on normal shutdown, including
-`SIGHUP`. Keep the desktop, instances and exam nodes off `sim-control`.
+**Which services can control the Mac?** The conductor holds the full
+credential. It can ask the bridge to run commands in designated services,
+restart them, rebuild the cluster and remove owned clusters. Its token
+directory is .sim-kiac/bridge/. The facilitator gets no token.
 
-**Who needs the token?** This standalone bridge mounts nothing. In the
-planned runtime, the conductor uses the bridge to run commands. Bank
-setup scripts also invoke `kind` and `docker` inside the setup helper
-(`sim-k8s-env`). Its CLI shims call the Mac directly to get kubeconfigs,
-load images and run node commands. These calls do not pass through the
-conductor, so giving only the conductor a token would break setup.
-Auxiliary cluster creation is part of that follow-up. This standalone
-HTTP API has no create route.
+The setup helper runs bank scripts that invoke kind and Docker commands.
+Its CLI shims need to obtain kubeconfigs, load images, run commands on
+owned nodes and manage auxiliary clusters. These calls go directly to
+the Mac because kiac runs there. The helper mounts only its own directory,
+.sim-kiac/helper-bridge/, with a separate credential restricted to those
+operations under /v1/kiac. This credential cannot execute commands in
+simulator services, restart them, rebuild the main cluster or refresh
+host mappings. Only aux-join may request a worker, and it needs exactly one.
 
-The helper joins the exam network too. A compromised helper could use
-the full bridge API, even with a read-only token mount. Treat the helper
-and the bank code it runs as trusted. Keep the credential out of exam
-mounts and logs. To keep the token exclusively in the conductor, the
-runtime would need to mediate the helper's operations there.
+The helper also joins the exam network. A compromised helper can still
+control exam nodes and read their kubeconfigs. Treat the helper and the
+bank scripts as trusted. Both credential directories are mounted read-only
+outside /shared. Each uses a different 32-byte secret, rotated at startup
+and removed on normal shutdown including SIGHUP. Directories have mode
+0700 and token files have mode 0600. Keep these files out of logs.
 
 Both listeners share 16 request slots. Each connection serves one request
 with a five-second socket inactivity timeout and a 1 MiB body limit.
 Use the listener's numeric address and port as `Host`. Requests with an
 `Origin` are rejected. Host commands have a 512 KiB combined output cap
 and a 120-second deadline (10 seconds for inventory and network inspection,
-600 seconds for local cluster creation). A disconnect stops the host CLI
+600 seconds for cluster creation, 1800 seconds for bank scripts and
+3600 seconds for a complete bootstrap). A disconnect stops the host CLI
 process group. Code already running inside a VM can outlive that CLI.
 
 - Service names must match the simulator's fixed list and the service
@@ -286,6 +289,10 @@ process group. Code already running inside a VM can outlive that CLI.
   alone grants no authority over another cluster.
 - Archive imports open regular files beneath `/shared/` without following
   symlinks. Every host kiac command uses `.sim-kiac/kiac-kubeconfig`.
+
+- The desktop drops its default routes and applies IPv4 and IPv6
+  firewall rules before starting the display. It exits if a rule fails.
+  The desktop and exam instances mount /shared read-only.
 
 ## The session gates are not security
 

@@ -298,7 +298,11 @@ environment_failed() { # the error
   echo
   printf '    %s\n' "${1:-no reason was given}"
   echo
-  echo "Full output:  ./sim logs k8s-env"
+  if [ "${SIM_RUNTIME:-docker}" = kiac ]; then
+    echo "Check ${SIM_KIAC_DIR:-.sim-kiac}/logs/ and ./sim logs k8s-env"
+  else
+    echo "Full output:  ./sim logs k8s-env"
+  fi
   exit 1
 }
 gave_up() { # seconds, variable
@@ -537,6 +541,31 @@ $usage
 EOF
 }
 
+# Keep Docker as the default, including when its daemon has stopped.
+# An explicit selection keeps down and purge on the intended runtime.
+case "${SIM_RUNTIME:-docker}" in
+  docker) ;;
+  kiac)
+    case "$cmd" in
+      down|status) exec bash scripts/kiac-stack.sh "$cmd" ;;
+      purge)
+        case "${2:-}" in
+          ""|--all) exec bash scripts/kiac-stack.sh purge "${2:-}" ;;
+          *) echo "$usage"; exit 1 ;;
+        esac ;;
+      doctor) exec bash scripts/kiac-stack.sh doctor ;;
+      ssh)
+        case "${2:-instance-1}" in
+          instance-1|instance-2) exec container exec -i -t "sim-${2:-instance-1}" su - candidate ;;
+          *) echo "$usage"; exit 1 ;;
+        esac ;;
+      logs) exec container logs --follow "sim-${2:-k8s-env}" ;;
+      grade) exec container exec sim-facilitator /entrypoint.sh grade ;;
+      update) echo "Update the checkout with git, then run SIM_RUNTIME=kiac ./sim up --build."; exit 1 ;;
+    esac ;;
+  *) echo "Set SIM_RUNTIME to docker or kiac." >&2; exit 1 ;;
+esac
+
 case "$cmd" in
   up)
     exam=""; build=${SIM_BUILD:-0}
@@ -554,7 +583,17 @@ case "$cmd" in
           fi ;;
       esac
     done
-    bring_up "$exam" ;;
+    if [ "${SIM_RUNTIME:-docker}" = kiac ]; then
+      mkdir -p .sim
+      normalize_line_endings
+      BANK="$exam" SIM_BUILD="$build" bash scripts/kiac-stack.sh up
+      echo "$SIM_PORT" > .sim/port
+      wait_for_boot
+      if [ -n "$exam" ] && [ "$(active_exam)" != "$exam" ]; then load_exam "$exam"; fi
+      echo "Simulator ready at $UI"
+    else
+      bring_up "$exam"
+    fi ;;
   open)  open_page ;;
   update)
     if ! command -v git >/dev/null 2>&1; then

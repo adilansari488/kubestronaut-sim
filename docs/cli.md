@@ -9,6 +9,8 @@ either one refuses, `purge --all` and its casing included
 purpose: the environment variables below have `sim.ps1` flags, listed
 alongside them.
 
+On Apple Silicon, set SIM_RUNTIME=kiac to use the [experimental kiac runtime](kiac.md). Docker Compose remains the default.
+
 Everything after `./sim up` can also be done in the browser at
 `http://localhost:8080`.
 
